@@ -1,0 +1,206 @@
+name: сборка набора правил bogachenko-dns
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: bogachenko-dns-publish
+  cancel-in-progress: false
+
+env:
+  SING_BOX_VERSION: "1.14.10"
+  SING_BOX_SHA256: "735c69efe07748af75f29ab5cb6c75b233980cc8591cb8439b037e2d1d1d00ef"
+  SOURCE_URL: "https://raw.githubusercontent.com/bogachenkove/dnsfilterlist/master/bogachenkoDNSFL.txt"
+
+jobs:
+  build:
+    name: компиляция и публикация
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: клонирование репозитория
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: true
+
+      - name: инициализация чистой ветки
+        run: |
+          set -u
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          current_commit=$(git rev-parse HEAD)
+          git checkout --orphan temp
+          git rm -rfq .
+          git checkout "$current_commit" -- .github/workflows
+
+      - name: установка sing-box
+        run: |
+          set -u
+
+          archive="sing-box-${SING_BOX_VERSION}-linux-amd64.tar.gz"
+          archive_path="$RUNNER_TEMP/$archive"
+          download_url="https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/${archive}"
+
+          curl \
+            --fail-with-body \
+            --show-error \
+            --silent \
+            --location \
+            --retry 4 \
+            --retry-all-errors \
+            --connect-timeout 20 \
+            --max-time 300 \
+            "$download_url" \
+            --output "$archive_path"
+
+          printf '%s  %s\n' "$SING_BOX_SHA256" "$archive_path" |
+            sha256sum --check -
+
+          tar -xzf "$archive_path" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/sing-box-${SING_BOX_VERSION}-linux-amd64" >> "$GITHUB_PATH"
+
+      - name: проверка версии sing-box
+        run: sing-box version
+
+      - name: загрузка и компиляция правил
+        run: |
+          set -u
+
+          curl \
+            --fail-with-body \
+            --show-error \
+            --silent \
+            --location \
+            --retry 4 \
+            --retry-all-errors \
+            --connect-timeout 20 \
+            --max-time 300 \
+            "$SOURCE_URL" \
+            --output source.txt
+
+          if [[ ! -s source.txt ]]; then
+            echo "::error::источник вернул пустой файл"
+            exit 1
+          fi
+
+          if grep -qiE '<!doctype[[:space:]]+html|<html' source.txt; then
+            echo "::error::источник вернул HTML вместо списка"
+            exit 1
+          fi
+
+          domain_count=$(grep -c '^||' source.txt || true)
+          regex_count=$(grep -c '^/' source.txt || true)
+
+          if (( domain_count < 500 )); then
+            echo "::error::подозрительно мало доменов: $domain_count"
+            exit 1
+          fi
+
+          if (( regex_count < 20 )); then
+            echo "::error::подозрительно мало регулярных выражений: $regex_count"
+            exit 1
+          fi
+
+          # sing-box пропускает правила с $denyallow: срезаем модификатор и добавляем @@-исключение
+          awk '
+          {
+            p = index($0, "/$denyallow=")
+            if (substr($0, 1, 1) == "/" && p > 1) {
+              print substr($0, 1, p)
+              n++
+              exc[n] = "@@||" substr($0, p + 12) "^"
+            } else print
+          }
+          END { for (i = 1; i <= n; i++) print exc[i] }
+          ' source.txt > patched.txt
+
+          sing-box rule-set convert -t adguard -o bogachenko.srs patched.txt
+
+          if [[ ! -s bogachenko.srs ]]; then
+            echo "::error::bogachenko.srs отсутствует или пуст"
+            exit 1
+          fi
+
+          matched() {
+            sing-box rule-set match -f binary bogachenko.srs "$1" 2>&1 |
+              grep -q 'match rules'
+          }
+
+          if ! matched doubleclick.net; then
+            echo "::error::нет совпадения для doubleclick.net"
+            exit 1
+          fi
+
+          if matched example.com; then
+            echo "::error::ложное совпадение для example.com"
+            exit 1
+          fi
+
+          if matched metric.gstatic.com; then
+            echo "::error::исключение metric.gstatic.com не сработало"
+            exit 1
+          fi
+
+          if ! matched metrics.example.org; then
+            echo "::error::правило metric не скомпилировано"
+            exit 1
+          fi
+
+      - name: публикация набора правил
+        run: |
+          set -u
+
+          git add bogachenko.srs .github/workflows
+          git commit -m "$(TZ='Europe/Moscow' date +'%d.%m.%Y %H:%M')"
+          git push --force origin temp:main
+
+  cleanup:
+    name: удаление старых запусков workflow
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: none
+      actions: write
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: удаление старых запусков workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -u
+
+          runs_file=$(mktemp)
+          trap 'rm -f "$runs_file"' EXIT
+
+          gh api \
+            --paginate \
+            "repos/$GH_REPO/actions/runs?per_page=100" \
+            --jq '.workflow_runs[].id' \
+            > "$runs_file"
+
+          while IFS= read -r run_id; do
+            [[ -n "$run_id" ]] || continue
+            [[ "$run_id" != "$CURRENT_RUN_ID" ]] || continue
+
+            gh api \
+              --method DELETE \
+              "repos/$GH_REPO/actions/runs/$run_id"
+          done < "$runs_file"
